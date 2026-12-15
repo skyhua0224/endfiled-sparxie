@@ -201,7 +201,8 @@ int main() {
     *global = reinterpret_cast<uintptr_t>(dir);
     void **entry = reinterpret_cast<void **>(dir + 0x78);
     auto build = [&](unsigned char *code, unsigned char *hot, int reg_rdx,
-                     int fn_off) {
+                     int fn_off, bool disp32 = false, int32_t table_off = 0x78,
+                     bool bad_candidate_first = false) {
       int n = 0;
       code[n++] = 0x48;
       code[n++] = 0x83;
@@ -219,8 +220,22 @@ int main() {
       code[n++] = 0xD1; // mov rdx,rcx
       code[n++] = 0x48;
       code[n++] = 0x8B;
-      code[n++] = reg_rdx ? 0x50 : 0x48;
-      code[n++] = 0x78; // mov rdx|rcx,[rax+0x78]
+      if (bad_candidate_first) {
+        code[n++] = reg_rdx ? 0x90 : 0x88;
+        const int32_t bad = 0; // out-of-range table offset must be skipped
+        memcpy(code + n, &bad, 4);
+        n += 4;
+        code[n++] = 0x48;
+        code[n++] = 0x8B;
+      }
+      if (disp32) {
+        code[n++] = reg_rdx ? 0x90 : 0x88;
+        memcpy(code + n, &table_off, 4);
+        n += 4; // mov rdx|rcx,[rax+disp32]
+      } else {
+        code[n++] = reg_rdx ? 0x50 : 0x48;
+        code[n++] = 0x78; // mov rdx|rcx,[rax+0x78]
+      }
       code[n++] = 0x48;
       code[n++] = 0x85;
       code[n++] = reg_rdx ? 0xD2 : 0xC9; // test
@@ -259,6 +274,29 @@ int main() {
           user.global == reinterpret_cast<uintptr_t>(global));
     CHECK(cl::ParseHotSlot(&mi_safe, &safe) && safe.fn_off == 0x4430 &&
           safe.ctx_off == 0x4438);
+    // 1.7.2 layout: mov rcx|rdx,[rax+disp32] (table offset +0x80)
+    unsigned char *code_user32 = mem + 0x300, *hot_user32 = mem + 0x1200,
+                  *code_safe32 = mem + 0x400, *hot_safe32 = mem + 0x1300;
+    build(code_user32, hot_user32, 0, 0x5300, true, 0x80);
+    build(code_safe32, hot_safe32, 1, 0x5430, true, 0x80);
+    MI mi_user32{code_user32}, mi_safe32{code_safe32};
+    cl::HotSlot user32, safe32;
+    CHECK(cl::ParseHotSlot(&mi_user32, &user32) && user32.fn_off == 0x5300 &&
+          user32.ctx_off == 0x5308 && user32.table_off == 0x80 &&
+          user32.global == reinterpret_cast<uintptr_t>(global));
+    CHECK(cl::ParseHotSlot(&mi_safe32, &safe32) && safe32.fn_off == 0x5430 &&
+          safe32.ctx_off == 0x5438 && safe32.table_off == 0x80);
+    // offsets outside 0 < off <= 0x100000 are rejected
+    build(code_user32, hot_user32, 0, 0x5300, true, 0);
+    CHECK(!cl::ParseHotSlot(&mi_user32, &user32));
+    build(code_user32, hot_user32, 0, 0x5300, true, 0x100001);
+    CHECK(!cl::ParseHotSlot(&mi_user32, &user32));
+    build(code_user32, hot_user32, 0, 0x5300, true, -0x10);
+    CHECK(!cl::ParseHotSlot(&mi_user32, &user32));
+    // a rejected candidate is skipped and the real table load is still found
+    build(code_user32, hot_user32, 0, 0x5300, true, 0x80, true);
+    CHECK(cl::ParseHotSlot(&mi_user32, &user32) && user32.fn_off == 0x5300 &&
+          user32.ctx_off == 0x5308 && user32.table_off == 0x80);
     unsigned char junk[64] = {0x90, 0x90, 0x90};
     MI mi_junk{junk};
     cl::HotSlot none;

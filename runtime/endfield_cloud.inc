@@ -132,6 +132,27 @@ RectF *__fastcall HookSafeArea(RectF *ret, void * /*ctx*/) {
   return ret;
 }
 
+// Diagnostic (needed after a game update): print the first bytes of a method's
+// machine code so the hot-fix check can be inspected when ParseHotSlot fails.
+void DumpMethodCode(const char *what, const void *method) {
+  const unsigned char *code =
+      method ? *reinterpret_cast<const unsigned char *const *>(method) : nullptr;
+  if (!code) {
+    Log("cloud: diag %s: code unavailable", what);
+    return;
+  }
+  char hex[3 * 96 + 1] = {};
+  int pos = 0;
+  __try {
+    for (int i = 0; i < 96; ++i)
+      pos += sprintf_s(hex + pos, sizeof(hex) - pos, "%02X", code[i]);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Log("cloud: diag %s: read faulted at byte %d", what, pos / 2);
+    return;
+  }
+  Log("cloud: diag %s entry=%p bytes=%s", what, code, hex);
+}
+
 // Reads the hot-fix check at the start of a managed method: mov rax,[rip+G];
 // ...; mov rcx|rdx,[rax+T]; test; jne HOT; and at HOT: mov rax,[rcx|rdx+fn];
 // test rax,rax; je; ...; mov rcx|rdx,[..+ctx].
@@ -151,14 +172,26 @@ bool ParseHotSlot(const void *method, HotSlot *out) {
     memcpy(&disp, code + g_at + 3, 4);
     out->global = reinterpret_cast<uintptr_t>(code + g_at + 7 + disp);
     int t_at = -1, reg = 0;
-    for (int i = g_at + 7; i < g_at + 40 && t_at < 0; ++i)
-      if (code[i] == 0x48 && code[i + 1] == 0x8B &&
-          (code[i + 2] == 0x48 || code[i + 2] == 0x50) &&
-          code[i + 3] < 0x80) { // mov rcx|rdx,[rax+disp8]
+    for (int i = g_at + 7; i < g_at + 40 && t_at < 0; ++i) {
+      if (!(code[i] == 0x48 && code[i + 1] == 0x8B))
+        continue;
+      const unsigned char modrm = code[i + 2];
+      if ((modrm == 0x48 || modrm == 0x50) && code[i + 3] < 0x80) {
+        // mov rcx|rdx,[rax+disp8]
         t_at = i;
-        reg = code[i + 2] == 0x48 ? 1 : 2;
+        reg = modrm == 0x48 ? 1 : 2;
         out->table_off = code[i + 3];
+      } else if (modrm == 0x88 || modrm == 0x90) {
+        // mov rcx|rdx,[rax+disp32] (seen in game 1.7.2)
+        int32_t off;
+        memcpy(&off, code + i + 3, 4);
+        if (off <= 0 || off > 0x100000)
+          continue;
+        t_at = i;
+        reg = modrm == 0x88 ? 1 : 2;
+        out->table_off = off;
       }
+    }
     if (t_at < 0)
       return false;
     int j_at = -1;
@@ -333,9 +366,12 @@ bool Prepare() {
       g_user.fn_off, g_user.ctx_off, g_safe.what, b ? "found" : "NOT found",
       static_cast<unsigned long long>(g_safe.global), g_safe.table_off,
       g_safe.fn_off, g_safe.ctx_off, g_alloc != nullptr, g_free != nullptr);
-  if (!(a && b))
+  if (!(a && b)) {
+    DumpMethodCode(g_user.what, m_user);
+    DumpMethodCode(g_safe.what, m_safe);
     g_last_fail = "the hot-fix check was not found in the machine code of the "
                   "two methods";
+  }
   __try {
     void *obj = *reinterpret_cast<void **>(g_user.global);
     void *table = obj ? *reinterpret_cast<void **>(static_cast<char *>(obj) +
